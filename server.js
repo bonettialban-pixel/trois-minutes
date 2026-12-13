@@ -1,173 +1,176 @@
-const path = require('path');
-const http = require('http');
 const express = require('express');
+const http = require('http');
 const { Server } = require('socket.io');
-
-const PORT = process.env.PORT || 3000;
-const ROUND = Number(process.env.ROUND_SECONDS) || 180;
-const VOTE = Number(process.env.VOTE_SECONDS) || 20;
-
-// Créneau quotidien (réglable par variables d'environnement)
-const ZONE = process.env.TIME_ZONE || 'Europe/Paris';
-const OPEN = Number(process.env.OPEN_HOUR ?? 21);
-const CLOSE = Number(process.env.CLOSE_HOUR ?? 22);
-const ALWAYS = process.env.ALWAYS_OPEN === '1';
-const clock = new Intl.DateTimeFormat('en-GB', { timeZone: ZONE, hourCycle: 'h23', hour: '2-digit', minute: '2-digit', second: '2-digit' });
-
-function status() {
-  const [h, m, s] = clock.format(new Date()).split(':').map(Number);
-  const since = (h * 3600 + m * 60 + s - OPEN * 3600 + 86400) % 86400;
-  const length = ((CLOSE - OPEN + 24) % 24) * 3600;
-  return { open: ALWAYS || since < length, seconds: 86400 - since, from: OPEN, to: CLOSE, always: ALWAYS };
-}
 
 const app = express();
 const server = http.createServer(app);
-const io = new Server(server, { maxHttpBufferSize: 4096 });
-app.get('/', (_req, res) => res.sendFile(path.join(__dirname, 'index.html')));
+const io = new Server(server);
 
-const queue = [];
-// Priorité à la même région ; après REGION_WAIT secondes, on associe avec n'importe qui
-const REGIONS = new Set(["Auvergne-Rhône-Alpes", "Bourgogne-Franche-Comté", "Bretagne", "Centre-Val de Loire", "Corse", "Grand Est", "Hauts-de-France", "Île-de-France", "Normandie", "Nouvelle-Aquitaine", "Occitanie", "Pays de la Loire", "Provence-Alpes-Côte d'Azur", "Outre-mer", "Belgique", "Suisse", "Québec", "Ailleurs"]);
-const REGION_WAIT = Number(process.env.REGION_WAIT ?? 10) * 1000;
-// Compteur : au plus un envoi à tous par seconde (sinon le serveur s'effondre avec la foule)
-let shown = 0;
-setInterval(() => {
-  const n = io.engine.clientsCount;
-  if (n !== shown) io.emit('online', (shown = n));
-}, 1000);
-const clean = (v, max) => String(v ?? '').trim().slice(0, max);
+app.use(express.static(__dirname));
 
-function end(room, reason) {
-  if (room.over) return;
-  room.over = true;
-  clearTimeout(room.timer);
-  for (const s of room.users) {
-    s.data.room = null;
-    s.emit('ended', { reason });
-  }
+let waitingUsers = [];
+const rooms = {};
+const blockedPairs = new Set();
+let totalVisitors = 124;
+
+const pseudos = ["Renard Bleu", "Ecureuil Curieux", "Hibou Calme", "Loutre Joyeuse", "Chat Sage", "Ours Doux", "Colibri Vif"];
+const motsDePasse = ["Tartine au miel", "Nuage d'ete", "Cafe noisette", "Etoile filante", "Menthe fraiche", "Pomme d'api"];
+const couleurs = [
+  { nom: "Terracotta", hex: "#F97316" },
+  { nom: "Vert Sauge", hex: "#22C55E" },
+  { nom: "Bleu Ciel", hex: "#0EA5E9" },
+  { nom: "Ambre Soleil", hex: "#EAB308" }
+];
+
+function normalize(str) {
+  return str.trim().toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "");
 }
 
-function match(a, b) {
-  const room = { users: [a, b], phase: 'chat', votes: new Map(), contacts: new Map(), over: false };
-  for (const [me, other] of [[a, b], [b, a]]) {
-    me.data.room = room;
-    me.emit('matched', { name: other.data.name, region: other.data.region, seconds: ROUND });
-  }
-  room.timer = setTimeout(() => {
-    room.phase = 'vote';
-    room.users.forEach(s => s.emit('vote', { seconds: VOTE }));
-    // Pas de réponse = « Partir »
-    room.timer = setTimeout(() => end(room, 'no-match'), VOTE * 1000);
-  }, ROUND * 1000);
+function getClientIp(socket) {
+  const fwd = socket.handshake.headers['x-forwarded-for'];
+  return fwd ? fwd.split(',')[0].trim() : socket.handshake.address;
 }
 
-const allowed = (a, b) => !a.data.blocked.has(b.id) && !b.data.blocked.has(a.id);
-const sameZone = (a, b) => !a.data.region || !b.data.region || a.data.region === b.data.region;
-const patient = s => Date.now() - s.data.since >= REGION_WAIT;
-
-setInterval(() => {
-  for (let i = 0; i < queue.length; i++) {
-    const a = queue[i];
-    const j = queue.findIndex((b, k) => k > i && allowed(a, b) && (sameZone(a, b) || patient(a) || patient(b)));
-    if (j < 0) continue;
-    const [b] = queue.splice(j, 1);
-    queue.splice(i--, 1);
-    match(a, b);
-  }
-}, 1000);
-
-function leave(socket, reason = 'left') {
-  const i = queue.indexOf(socket);
-  if (i >= 0) queue.splice(i, 1);
-  if (socket.data.room) end(socket.data.room, reason);
+function isDaytimeParis() {
+  const hourStr = new Intl.DateTimeFormat('fr-FR', {
+    timeZone: 'Europe/Paris',
+    hour: 'numeric',
+    hour12: false
+  }).format(new Date());
+  const hour = parseInt(hourStr, 10);
+  return hour >= 8 && hour < 20;
 }
 
-// À l'ouverture et à la fermeture, prévenir tout le monde.
-// Les discussions déjà commencées continuent après la fermeture.
-let wasOpen = status().open;
-setInterval(() => {
-  const now = status();
-  if (now.open === wasOpen) return;
-  wasOpen = now.open;
-  if (!now.open) queue.length = 0;
-  io.emit('status', now);
-}, 1000);
+function broadcastStats() {
+  const cityCounts = {};
+  waitingUsers.forEach(u => {
+    cityCounts[u.city] = (cityCounts[u.city] || 0) + 1;
+  });
+  io.emit('stats', {
+    online: io.engine.clientsCount,
+    visitors: totalVisitors,
+    cities: cityCounts,
+    isDay: isDaytimeParis()
+  });
+}
 
-io.on('connection', socket => {
-  socket.emit('status', status());
-  socket.data.blocked = new Set();
-  socket.emit('online', io.engine.clientsCount);
+setInterval(broadcastStats, 30000);
 
-  socket.on('find', data => {
-    const name = clean(data?.name, 20) || 'Anonyme';
-    if (data?.adult !== true || socket.data.room || queue.includes(socket)) return;
-    if (!status().open) return socket.emit('status', status());
-    socket.data.name = name;
-    socket.data.region = REGIONS.has(data?.region) ? data.region : '';
-    socket.data.since = Date.now();
-    // D'abord la même région, puis quelqu'un qui attend depuis assez longtemps
-    let i = queue.findIndex(w => allowed(w, socket) && sameZone(w, socket));
-    if (i < 0) i = queue.findIndex(w => allowed(w, socket) && patient(w));
-    if (i >= 0) match(queue.splice(i, 1)[0], socket);
-    else {
-      queue.push(socket);
-      socket.emit('waiting');
+io.on('connection', (socket) => {
+  totalVisitors++;
+  const ip = getClientIp(socket);
+  broadcastStats();
+
+  socket.on('search', ({ city, spot, duration, acceptedTerms }) => {
+    if (!acceptedTerms) return socket.emit('error_msg', "Veuillez confirmer avoir 18 ans et accepter la charte.");
+    if (!isDaytimeParis()) return socket.emit('error_msg', "Rencontres ouvertes uniquement en journee (8h - 20h).");
+
+    waitingUsers = waitingUsers.filter(u => u.id !== socket.id);
+
+    const normCity = normalize(city);
+    const matchIndex = waitingUsers.findIndex(u => {
+      const pairKey = [ip, u.ip].sort().join('|');
+      return u.normCity === normCity && u.duration === duration && !blockedPairs.has(pairKey);
+    });
+
+    if (matchIndex !== -1) {
+      const partner = waitingUsers.splice(matchIndex, 1)[0];
+      const roomId = `room_${partner.id}_${socket.id}`;
+
+      const p1Pseudo = pseudos[Math.floor(Math.random() * pseudos.length)];
+      let p2Pseudo = pseudos[Math.floor(Math.random() * pseudos.length)];
+      if (p1Pseudo === p2Pseudo) p2Pseudo += " 2";
+
+      const motDePasse = motsDePasse[Math.floor(Math.random() * motsDePasse.length)];
+      const couleur = couleurs[Math.floor(Math.random() * couleurs.length)];
+      const chosenSpot = spot.trim() || partner.spot.trim() || "Devant la mairie";
+
+      rooms[roomId] = {
+        users: [partner.id, socket.id],
+        ips: [partner.ip, ip],
+        duration,
+        timerStarted: false,
+        contacts: {}
+      };
+
+      socket.join(roomId);
+      const partnerSocket = io.sockets.sockets.get(partner.id);
+      if (partnerSocket) partnerSocket.join(roomId);
+
+      io.to(partner.id).emit('matched', {
+        roomId, myPseudo: p1Pseudo, partnerPseudo: p2Pseudo,
+        city: partner.city, spot: chosenSpot, duration, motDePasse, couleur
+      });
+
+      io.to(socket.id).emit('matched', {
+        roomId, myPseudo: p2Pseudo, partnerPseudo: p1Pseudo,
+        city: city.trim(), spot: chosenSpot, duration, motDePasse, couleur
+      });
+    } else {
+      waitingUsers.push({ id: socket.id, ip, city: city.trim(), normCity, spot: spot.trim(), duration });
+    }
+    broadcastStats();
+  });
+
+  socket.on('cancel_search', () => {
+    waitingUsers = waitingUsers.filter(u => u.id !== socket.id);
+    broadcastStats();
+  });
+
+  socket.on('chat_msg', ({ roomId, sender, text }) => {
+    if (rooms[roomId]) io.to(roomId).emit('chat_msg', { sender, text });
+  });
+
+  socket.on('start_timer', ({ roomId }) => {
+    const room = rooms[roomId];
+    if (room && !room.timerStarted) {
+      room.timerStarted = true;
+      io.to(roomId).emit('timer_started', { endTime: Date.now() + room.duration * 60 * 1000 });
     }
   });
 
-  socket.on('message', text => {
-    const room = socket.data.room;
-    const body = clean(text, 500);
-    const now = Date.now();
-    if (!room || room.phase === 'vote' || !body || now - (socket.data.last || 0) < 400) return;
-    socket.data.last = now;
-    room.users.forEach(s => s.emit('message', { mine: s === socket, body }));
+  socket.on('end_timer_now', ({ roomId }) => {
+    if (rooms[roomId]) io.to(roomId).emit('timer_ended');
   });
 
-  socket.on('typing', () => {
-    socket.data.room?.users.filter(s => s !== socket).forEach(s => s.emit('typing'));
-  });
-
-  socket.on('decide', choice => {
-    const room = socket.data.room;
-    if (!room || room.phase !== 'vote' || room.votes.has(socket.id)) return;
-    room.votes.set(socket.id, choice === 'stay');
-    // Le vote de l'autre reste secret tant que les deux n'ont pas répondu
-    if (room.votes.size < 2) return;
-    if ([...room.votes.values()].every(Boolean)) {
-      clearTimeout(room.timer);
-      room.phase = 'free';
-      room.users.forEach(s => s.emit('connected'));
-    } else end(room, 'no-match');
-  });
-
-  // Échange de contacts : rien n'est transmis tant que les deux n'ont pas partagé
-  socket.on('share', data => {
-    const room = socket.data.room;
-    if (!room || room.phase !== 'free' || room.contacts.has(socket.id)) return;
-    const network = ['Instagram', 'Discord', 'Snapchat'].find(n => n === data?.network);
-    const handle = clean(data?.handle, 33).replace(/^@/, '');
-    if (!network || !/^[\w.-]{2,32}$/.test(handle)) return socket.emit('share-error');
-    room.contacts.set(socket.id, { network, handle });
-    if (room.contacts.size < 2) return socket.emit('share-wait');
-    for (const s of room.users) {
-      const other = room.users.find(u => u !== s);
-      s.emit('contact', room.contacts.get(other.id));
-    }
-  });
-
-  socket.on('report', () => {
-    const room = socket.data.room;
+  socket.on('share_contact', ({ roomId, contact }) => {
+    const room = rooms[roomId];
     if (!room) return;
-    const other = room.users.find(s => s !== socket);
-    socket.data.blocked.add(other.id);
-    console.warn(`[signalement] ${new Date().toISOString()} ${socket.id} -> ${other.id} (${other.data.name})`);
-    end(room, 'left');
+    room.contacts[socket.id] = contact;
+    const [u1, u2] = room.users;
+    if (room.contacts[u1] && room.contacts[u2]) {
+      io.to(u1).emit('mutual_contact', { partnerContact: room.contacts[u2] });
+      io.to(u2).emit('mutual_contact', { partnerContact: room.contacts[u1] });
+    }
   });
 
-  socket.on('leave', () => leave(socket));
-  socket.on('disconnect', () => { leave(socket); });
+  socket.on('report_user', ({ roomId }) => {
+    const room = rooms[roomId];
+    if (room) {
+      blockedPairs.add(room.ips.sort().join('|'));
+      io.to(roomId).emit('partner_left');
+      delete rooms[roomId];
+    }
+  });
+
+  socket.on('leave_room', ({ roomId }) => {
+    if (rooms[roomId]) {
+      socket.to(roomId).emit('partner_left');
+      delete rooms[roomId];
+    }
+  });
+
+  socket.on('disconnect', () => {
+    waitingUsers = waitingUsers.filter(u => u.id !== socket.id);
+    for (const roomId in rooms) {
+      if (rooms[roomId].users.includes(socket.id)) {
+        socket.to(roomId).emit('partner_left');
+        delete rooms[roomId];
+      }
+    }
+    broadcastStats();
+  });
 });
 
-server.listen(PORT, () => console.log(`Trois Minutes : http://localhost:${PORT}`));
+const PORT = process.env.PORT || 3000;
+server.listen(PORT, () => console.log(`Rencontre Timer actif sur le port ${PORT}`));
