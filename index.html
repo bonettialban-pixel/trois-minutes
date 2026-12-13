@@ -95,7 +95,7 @@ const $ = id => document.getElementById(id);
 const socket = io();
 
 // Mettez ici votre pseudo Buy Me a Coffee. Vide = bouton masqué.
-const COFFEE = '';
+const COFFEE = 'alvomeet';
 if (COFFEE) document.querySelectorAll('.coffee').forEach(a => { a.href = 'https://buymeacoffee.com/' + COFFEE; a.hidden = false; });
 let tick, typingTimer, slotTimer, isOpen = false, lastTyping = 0;
 
