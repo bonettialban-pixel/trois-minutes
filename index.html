@@ -41,6 +41,15 @@ label input{width:auto}
 .coffee[hidden]{display:none}
 .live{align-self:center;display:flex;align-items:center;gap:8px;background:var(--card);color:var(--ink);padding:6px 14px;border-radius:99px;font-weight:700}
 .live i{width:10px;height:10px;border-radius:50%;background:#4ade80}
+#share{flex-direction:column;background:var(--card);padding:12px;border-radius:16px;font-size:.9rem}
+#share[hidden],.contact[hidden]{display:none}
+.row{display:flex;flex-wrap:wrap;gap:8px}
+.row input{flex:1 1 130px;width:auto;background:var(--bg)}
+select{font:inherit;border:0;border-radius:14px;padding:0 10px;background:var(--bg);color:var(--ink);min-height:50px}
+.row button{flex:1}
+.contact{background:var(--stay);color:#231300;font-weight:700;padding:12px;border-radius:14px;text-align:center;user-select:all;overflow-wrap:anywhere}
+#home select{width:100%;background:var(--card);padding:0 12px}
+header b{min-width:0;overflow-wrap:anywhere;font-size:.9rem}
 </style>
 </head>
 <body>
@@ -53,7 +62,8 @@ label input{width:auto}
   <p id="slot" aria-live="off"></p>
   <p>Discutez avec une personne inconnue. Ensuite, chacun choisit : rester ou partir.</p>
   <input id="name" maxlength="20" placeholder="Pseudo (facultatif)" autocomplete="off">
-  <label><input type="checkbox" id="adult"> J'ai 18 ans ou plus et je reste respectueux</label>
+  <select id="region" aria-label="Votre région (facultatif)"><option value="">Région (facultatif, visible par l'autre)</option><option>Auvergne-Rhône-Alpes</option><option>Bourgogne-Franche-Comté</option><option>Bretagne</option><option>Centre-Val de Loire</option><option>Corse</option><option>Grand Est</option><option>Hauts-de-France</option><option>Île-de-France</option><option>Normandie</option><option>Nouvelle-Aquitaine</option><option>Occitanie</option><option>Pays de la Loire</option><option>Provence-Alpes-Côte d'Azur</option><option>Outre-mer</option><option>Belgique</option><option>Suisse</option><option>Québec</option><option>Ailleurs</option></select>
+  <label><input type="checkbox" id="adult"> J'accepte et je déclare sur l'honneur avoir 18 ans ou plus, et être franc, loyal et respectueux</label>
   <button id="start" disabled>Rencontrer quelqu'un</button>
   <a class="coffee" target="_blank" rel="noopener" hidden>☕ Offrez-moi un café</a>
 </section>
@@ -77,12 +87,23 @@ label input{width:auto}
     <button data-v="stay">Rester</button>
     <button data-v="leave" class="alt">Partir</button>
   </div>
+  <form id="share" hidden>
+    <p><b>Restez en contact</b><br>Votre pseudo ne sera montré que si vous partagez tous les deux.</p>
+    <div class="row">
+      <select id="network" aria-label="Réseau"><option>Instagram</option><option>Discord</option><option>Snapchat</option></select>
+      <input id="handle" maxlength="33" placeholder="Votre pseudo" autocomplete="off" autocapitalize="off">
+      <button>Partager</button>
+    </div>
+    <p id="sharestate">Ne donnez que ce qu'une personne inconnue peut voir. N'envoyez jamais d'argent.</p>
+  </form>
+  <p class="contact" hidden></p>
   <form id="send"><input id="text" maxlength="500" placeholder="Votre message" autocomplete="off"><button>Envoyer</button></form>
 </section>
 
 <section id="end" class="center">
   <h2 id="endtitle"></h2>
   <p id="endtext"></p>
+  <p class="contact" hidden></p>
   <button id="again">Nouvelle rencontre</button>
   <button class="alt" id="back">Accueil</button>
   <a class="coffee" target="_blank" rel="noopener" hidden>☕ Offrez-moi un café</a>
@@ -111,7 +132,7 @@ function countdown(seconds, draw) {
   const step = () => draw(Math.max(0, Math.ceil((end - Date.now()) / 1000)));
   step(); tick = setInterval(step, 250);
 }
-const find = () => { if (!isOpen) return show('home'); show('wait'); socket.emit('find', { name: $('name').value, adult: $('adult').checked }); };
+const find = () => { if (!isOpen) return show('home'); show('wait'); socket.emit('find', { name: $('name').value, region: $('region').value, adult: $('adult').checked }); };
 const ready = () => $('start').disabled = !(isOpen && $('adult').checked);
 
 $('name').oninput = $('adult').onchange = ready;
@@ -149,9 +170,10 @@ socket.on('status', ({ open, seconds, from, to, always }) => {
 });
 
 socket.on('online', n => document.querySelectorAll('.count').forEach(e => e.textContent = n));
-socket.on('matched', ({ name, seconds }) => {
+socket.on('matched', ({ name, region, seconds }) => {
+  resetShare();
   $('log').textContent = ''; $('text').value = '';
-  $('peer').textContent = name;
+  $('peer').textContent = region ? `${name} · ${region}` : name;
   $('choice').style.display = 'none'; $('send').style.display = 'flex'; $('bar').style.display = 'block';
   document.querySelectorAll('[data-v]').forEach(x => x.disabled = false);
   add('Vous avez 3 minutes. Dites bonjour !', 'note');
@@ -175,10 +197,30 @@ socket.on('connected', () => {
   clearInterval(tick);
   $('choice').style.display = 'none'; $('send').style.display = 'flex'; $('bar').style.display = 'none';
   $('clock').textContent = '∞';
+  $('share').hidden = false;
   add('Vous avez tous les deux choisi de rester. La discussion continue sans limite.', 'note');
 });
+const contacts = document.querySelectorAll('.contact');
+function resetShare() {
+  $('share').hidden = true; $('handle').value = '';
+  $('share').querySelector('button').disabled = false;
+  $('sharestate').textContent = "Ne donnez que ce qu'une personne inconnue peut voir. N'envoyez jamais d'argent.";
+  contacts.forEach(c => { c.hidden = true; c.textContent = ''; });
+}
+$('share').onsubmit = e => { e.preventDefault(); socket.emit('share', { network: $('network').value, handle: $('handle').value.trim() }); };
+socket.on('share-error', () => $('sharestate').textContent = 'Pseudo non valide : lettres, chiffres, point, tiret ou _ (sans espace).');
+socket.on('share-wait', () => {
+  $('share').querySelector('button').disabled = true;
+  $('sharestate').textContent = "Envoyé. En attente que l'autre personne partage aussi…";
+});
+socket.on('contact', ({ network, handle }) => {
+  $('share').hidden = true;
+  contacts.forEach(c => { c.textContent = `${network} : ${handle} (notez-le !)`; c.hidden = false; });
+});
+
 socket.on('ended', ({ reason }) => {
   clearInterval(tick);
+  $('share').hidden = true;
   $('endtitle').textContent = 'Rencontre terminée';
   $('endtext').textContent = reason === 'no-match' ? 'Pas de connexion cette fois.' : 'La discussion a été fermée.';
   show('end');

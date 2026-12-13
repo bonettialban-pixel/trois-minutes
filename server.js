@@ -27,6 +27,9 @@ const io = new Server(server, { maxHttpBufferSize: 4096 });
 app.get('/', (_req, res) => res.sendFile(path.join(__dirname, 'index.html')));
 
 const queue = [];
+// Priorité à la même région ; après REGION_WAIT secondes, on associe avec n'importe qui
+const REGIONS = new Set(["Auvergne-Rhône-Alpes", "Bourgogne-Franche-Comté", "Bretagne", "Centre-Val de Loire", "Corse", "Grand Est", "Hauts-de-France", "Île-de-France", "Normandie", "Nouvelle-Aquitaine", "Occitanie", "Pays de la Loire", "Provence-Alpes-Côte d'Azur", "Outre-mer", "Belgique", "Suisse", "Québec", "Ailleurs"]);
+const REGION_WAIT = Number(process.env.REGION_WAIT ?? 10) * 1000;
 // Compteur : au plus un envoi à tous par seconde (sinon le serveur s'effondre avec la foule)
 let shown = 0;
 setInterval(() => {
@@ -46,10 +49,10 @@ function end(room, reason) {
 }
 
 function match(a, b) {
-  const room = { users: [a, b], phase: 'chat', votes: new Map(), over: false };
+  const room = { users: [a, b], phase: 'chat', votes: new Map(), contacts: new Map(), over: false };
   for (const [me, other] of [[a, b], [b, a]]) {
     me.data.room = room;
-    me.emit('matched', { name: other.data.name, seconds: ROUND });
+    me.emit('matched', { name: other.data.name, region: other.data.region, seconds: ROUND });
   }
   room.timer = setTimeout(() => {
     room.phase = 'vote';
@@ -58,6 +61,21 @@ function match(a, b) {
     room.timer = setTimeout(() => end(room, 'no-match'), VOTE * 1000);
   }, ROUND * 1000);
 }
+
+const allowed = (a, b) => !a.data.blocked.has(b.id) && !b.data.blocked.has(a.id);
+const sameZone = (a, b) => !a.data.region || !b.data.region || a.data.region === b.data.region;
+const patient = s => Date.now() - s.data.since >= REGION_WAIT;
+
+setInterval(() => {
+  for (let i = 0; i < queue.length; i++) {
+    const a = queue[i];
+    const j = queue.findIndex((b, k) => k > i && allowed(a, b) && (sameZone(a, b) || patient(a) || patient(b)));
+    if (j < 0) continue;
+    const [b] = queue.splice(j, 1);
+    queue.splice(i--, 1);
+    match(a, b);
+  }
+}, 1000);
 
 function leave(socket, reason = 'left') {
   const i = queue.indexOf(socket);
@@ -86,8 +104,11 @@ io.on('connection', socket => {
     if (data?.adult !== true || socket.data.room || queue.includes(socket)) return;
     if (!status().open) return socket.emit('status', status());
     socket.data.name = name;
-    // Première personne en file qui n'est pas bloquée (dans un sens ou l'autre)
-    const i = queue.findIndex(w => !w.data.blocked.has(socket.id) && !socket.data.blocked.has(w.id));
+    socket.data.region = REGIONS.has(data?.region) ? data.region : '';
+    socket.data.since = Date.now();
+    // D'abord la même région, puis quelqu'un qui attend depuis assez longtemps
+    let i = queue.findIndex(w => allowed(w, socket) && sameZone(w, socket));
+    if (i < 0) i = queue.findIndex(w => allowed(w, socket) && patient(w));
     if (i >= 0) match(queue.splice(i, 1)[0], socket);
     else {
       queue.push(socket);
@@ -119,6 +140,21 @@ io.on('connection', socket => {
       room.phase = 'free';
       room.users.forEach(s => s.emit('connected'));
     } else end(room, 'no-match');
+  });
+
+  // Échange de contacts : rien n'est transmis tant que les deux n'ont pas partagé
+  socket.on('share', data => {
+    const room = socket.data.room;
+    if (!room || room.phase !== 'free' || room.contacts.has(socket.id)) return;
+    const network = ['Instagram', 'Discord', 'Snapchat'].find(n => n === data?.network);
+    const handle = clean(data?.handle, 33).replace(/^@/, '');
+    if (!network || !/^[\w.-]{2,32}$/.test(handle)) return socket.emit('share-error');
+    room.contacts.set(socket.id, { network, handle });
+    if (room.contacts.size < 2) return socket.emit('share-wait');
+    for (const s of room.users) {
+      const other = room.users.find(u => u !== s);
+      s.emit('contact', room.contacts.get(other.id));
+    }
   });
 
   socket.on('report', () => {
