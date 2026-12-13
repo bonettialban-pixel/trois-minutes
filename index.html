@@ -1,0 +1,189 @@
+<!doctype html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="description" content="Des amis, ou peut-être plus : 3 minutes pour discuter, puis chacun choisit.">
+<title>Trois Minutes</title>
+<style>
+:root{--bg:#17122b;--card:#231c40;--ink:#f6f1ff;--dim:#a79fc4;--stay:#ffb35c;--leave:#3a3160}
+*{box-sizing:border-box;margin:0}
+body{background:var(--bg);color:var(--ink);font:16px/1.45 system-ui,sans-serif;height:100dvh;display:flex;justify-content:center}
+main{width:100%;max-width:480px;display:flex;flex-direction:column;padding:16px;min-height:0}
+section{display:none;flex:1;flex-direction:column;gap:14px;min-height:0}
+section.on{display:flex}
+.center{justify-content:center;text-align:center}
+h1{font-size:2.6rem;letter-spacing:-.03em}
+p{color:var(--dim)}
+input,button{font:inherit;border:0;border-radius:14px;padding:14px 16px}
+input{background:var(--card);color:var(--ink);width:100%;min-width:0}
+button{background:var(--stay);color:#231300;font-weight:700;cursor:pointer}
+button.alt{background:var(--leave);color:var(--ink)}
+button:disabled{opacity:.4;cursor:default}
+header{display:flex;align-items:center;gap:10px}
+header b{flex:1}
+header button{padding:8px 10px;font-size:.85rem}
+#clock{font-variant-numeric:tabular-nums;font-size:1.4rem;color:var(--stay)}
+#bar{height:4px;background:var(--stay);border-radius:2px}
+#log{flex:1;overflow-y:auto;display:flex;flex-direction:column;gap:8px}
+.msg{background:var(--card);padding:10px 14px;border-radius:16px;max-width:82%;align-self:flex-start;white-space:pre-wrap;overflow-wrap:anywhere}
+.msg.mine{align-self:flex-end;background:#5b45a8}
+.note{align-self:center;color:var(--dim);font-size:.9rem;text-align:center}
+#typing{font-size:.85rem;min-height:1.2em}
+form{display:flex;gap:8px}
+#choice{display:none;flex-direction:column;gap:8px;text-align:center}
+.pulse{width:72px;height:72px;border-radius:50%;background:var(--stay);margin:0 auto;animation:p 1.4s infinite alternate}
+@keyframes p{to{transform:scale(.6);opacity:.4}}
+@media(prefers-reduced-motion:reduce){.pulse{animation:none}}
+label{color:var(--dim);font-size:.9rem}
+label input{width:auto}
+.coffee{color:var(--stay);font-weight:700}
+.coffee[hidden]{display:none}
+.live{align-self:center;display:flex;align-items:center;gap:8px;background:var(--card);color:var(--ink);padding:6px 14px;border-radius:99px;font-weight:700}
+.live i{width:10px;height:10px;border-radius:50%;background:#4ade80}
+</style>
+</head>
+<body>
+<main>
+<section id="home" class="on center">
+  <h1>Trois Minutes</h1>
+  <p style="color:var(--stay);font-weight:700;font-size:1.2rem">Des amis… ou peut-être plus</p>
+  <p>Anonyme · Sans inscription</p>
+  <p class="live"><i></i><span class="count">–</span> en ligne</p>
+  <p id="slot" aria-live="off"></p>
+  <p>Discutez avec une personne inconnue. Ensuite, chacun choisit : rester ou partir.</p>
+  <input id="name" maxlength="20" placeholder="Pseudo (facultatif)" autocomplete="off">
+  <label><input type="checkbox" id="adult"> J'ai 18 ans ou plus et je reste respectueux</label>
+  <button id="start" disabled>Rencontrer quelqu'un</button>
+  <a class="coffee" target="_blank" rel="noopener" hidden>☕ Offrez-moi un café</a>
+</section>
+
+<section id="wait" class="center">
+  <div class="pulse"></div>
+  <p>Recherche de quelqu'un…</p>
+  <p class="live"><i></i><span class="count">–</span> en ligne</p>
+  <button class="alt" id="cancel">Annuler</button>
+</section>
+
+<section id="chat">
+  <header><b id="peer"></b><span id="clock"></span>
+    <button class="alt" id="report">Signaler</button>
+    <button class="alt" id="quit">Quitter</button></header>
+  <div id="bar"></div>
+  <div id="log" aria-live="polite"></div>
+  <p id="typing"></p>
+  <div id="choice">
+    <p>Le temps est écoulé. <span id="votetime"></span> s pour choisir.</p>
+    <button data-v="stay">Rester</button>
+    <button data-v="leave" class="alt">Partir</button>
+  </div>
+  <form id="send"><input id="text" maxlength="500" placeholder="Votre message" autocomplete="off"><button>Envoyer</button></form>
+</section>
+
+<section id="end" class="center">
+  <h2 id="endtitle"></h2>
+  <p id="endtext"></p>
+  <button id="again">Nouvelle rencontre</button>
+  <button class="alt" id="back">Accueil</button>
+  <a class="coffee" target="_blank" rel="noopener" hidden>☕ Offrez-moi un café</a>
+</section>
+</main>
+
+<script src="/socket.io/socket.io.js"></script>
+<script>
+const $ = id => document.getElementById(id);
+const socket = io();
+
+// Mettez ici votre pseudo Buy Me a Coffee. Vide = bouton masqué.
+const COFFEE = '';
+if (COFFEE) document.querySelectorAll('.coffee').forEach(a => { a.href = 'https://buymeacoffee.com/' + COFFEE; a.hidden = false; });
+let tick, typingTimer, slotTimer, isOpen = false, lastTyping = 0;
+
+const show = id => document.querySelectorAll('section').forEach(s => s.classList.toggle('on', s.id === id));
+const add = (text, cls) => {
+  const d = document.createElement('div');
+  d.className = cls; d.textContent = text;
+  $('log').append(d); $('log').scrollTop = $('log').scrollHeight;
+};
+function countdown(seconds, draw) {
+  clearInterval(tick);
+  const end = Date.now() + seconds * 1000;
+  const step = () => draw(Math.max(0, Math.ceil((end - Date.now()) / 1000)));
+  step(); tick = setInterval(step, 250);
+}
+const find = () => { if (!isOpen) return show('home'); show('wait'); socket.emit('find', { name: $('name').value, adult: $('adult').checked }); };
+const ready = () => $('start').disabled = !(isOpen && $('adult').checked);
+
+$('name').oninput = $('adult').onchange = ready;
+$('start').onclick = $('again').onclick = find;
+$('cancel').onclick = () => { socket.emit('leave'); show('home'); };
+$('back').onclick = () => show('home');
+$('quit').onclick = () => socket.emit('leave');
+$('report').onclick = () => { if (confirm('Signaler cette personne et quitter ?')) socket.emit('report'); };
+$('send').onsubmit = e => {
+  e.preventDefault();
+  const v = $('text').value.trim();
+  if (!v || Date.now() - (window.sent || 0) < 450) return;
+  window.sent = Date.now(); socket.emit('message', v); $('text').value = '';
+};
+$('text').oninput = () => { if (Date.now() - lastTyping > 1000) { lastTyping = Date.now(); socket.emit('typing'); } };
+document.querySelectorAll('[data-v]').forEach(b => b.onclick = () => {
+  socket.emit('decide', b.dataset.v);
+  document.querySelectorAll('[data-v]').forEach(x => x.disabled = true);
+  add('Choix envoyé. En attente de la réponse…', 'note');
+});
+
+socket.on('status', ({ open, seconds, from, to, always }) => {
+  isOpen = open; ready();
+  clearInterval(slotTimer);
+  const end = Date.now() + seconds * 1000;
+  const two = n => String(n).padStart(2, '0');
+  const draw = () => {
+    const s = Math.max(0, Math.ceil((end - Date.now()) / 1000));
+    $('slot').textContent = open
+      ? (always ? 'Ouvert' : `C'est ouvert, jusqu'à ${to} h !`)
+      : `Rendez-vous chaque soir de ${from} h à ${to} h (heure de Paris). Ouverture dans ${two(Math.floor(s / 3600))}:${two(Math.floor(s / 60) % 60)}:${two(s % 60)}`;
+  };
+  draw(); slotTimer = setInterval(draw, 500);
+  if (!open && $('wait').classList.contains('on')) show('home');
+});
+
+socket.on('online', n => document.querySelectorAll('.count').forEach(e => e.textContent = n));
+socket.on('matched', ({ name, seconds }) => {
+  $('log').textContent = ''; $('text').value = '';
+  $('peer').textContent = name;
+  $('choice').style.display = 'none'; $('send').style.display = 'flex'; $('bar').style.display = 'block';
+  document.querySelectorAll('[data-v]').forEach(x => x.disabled = false);
+  add('Vous avez 3 minutes. Dites bonjour !', 'note');
+  show('chat');
+  countdown(seconds, s => {
+    $('clock').textContent = Math.floor(s / 60) + ':' + String(s % 60).padStart(2, '0');
+    $('bar').style.width = (s / seconds * 100) + '%';
+  });
+});
+socket.on('message', ({ mine, body }) => { $('typing').textContent = ''; add(body, mine ? 'msg mine' : 'msg'); });
+socket.on('typing', () => {
+  $('typing').textContent = 'En train d\'écrire…';
+  clearTimeout(typingTimer); typingTimer = setTimeout(() => $('typing').textContent = '', 1500);
+});
+socket.on('vote', ({ seconds }) => {
+  $('send').style.display = $('bar').style.display = 'none'; $('choice').style.display = 'flex';
+  $('clock').textContent = '';
+  countdown(seconds, s => $('votetime').textContent = s);
+});
+socket.on('connected', () => {
+  clearInterval(tick);
+  $('choice').style.display = 'none'; $('send').style.display = 'flex'; $('bar').style.display = 'none';
+  $('clock').textContent = '∞';
+  add('Vous avez tous les deux choisi de rester. La discussion continue sans limite.', 'note');
+});
+socket.on('ended', ({ reason }) => {
+  clearInterval(tick);
+  $('endtitle').textContent = 'Rencontre terminée';
+  $('endtext').textContent = reason === 'no-match' ? 'Pas de connexion cette fois.' : 'La discussion a été fermée.';
+  show('end');
+});
+socket.on('disconnect', () => { clearInterval(tick); show('home'); });
+</script>
+</body>
+</html>
