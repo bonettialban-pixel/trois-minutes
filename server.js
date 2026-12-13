@@ -27,7 +27,12 @@ const io = new Server(server, { maxHttpBufferSize: 4096 });
 app.get('/', (_req, res) => res.sendFile(path.join(__dirname, 'index.html')));
 
 const queue = [];
-const online = () => io.emit('online', io.engine.clientsCount);
+// Compteur : au plus un envoi à tous par seconde (sinon le serveur s'effondre avec la foule)
+let shown = 0;
+setInterval(() => {
+  const n = io.engine.clientsCount;
+  if (n !== shown) io.emit('online', (shown = n));
+}, 1000);
 const clean = (v, max) => String(v ?? '').trim().slice(0, max);
 
 function end(room, reason) {
@@ -74,7 +79,7 @@ setInterval(() => {
 io.on('connection', socket => {
   socket.emit('status', status());
   socket.data.blocked = new Set();
-  online();
+  socket.emit('online', io.engine.clientsCount);
 
   socket.on('find', data => {
     const name = clean(data?.name, 20) || 'Anonyme';
@@ -126,7 +131,7 @@ io.on('connection', socket => {
   });
 
   socket.on('leave', () => leave(socket));
-  socket.on('disconnect', () => { leave(socket); online(); });
+  socket.on('disconnect', () => { leave(socket); });
 });
 
 server.listen(PORT, () => console.log(`Trois Minutes : http://localhost:${PORT}`));
